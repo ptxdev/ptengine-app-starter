@@ -5,9 +5,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { RULES } from './manifest.mjs';
 
-test('validScopes：含 notify:send，末尾是 page:inspect（manifest 校验据此放行）', () => {
+test('validScopes：含 notify:send、page:inspect，末尾是 agent-task:run（manifest 校验据此放行）', () => {
     assert.ok(RULES.validScopes.includes('notify:send'));
-    assert.equal(RULES.validScopes.at(-1), 'page:inspect', '缺 page:inspect（跑 npm run sync-rules）');
+    assert.ok(RULES.validScopes.includes('page:inspect'));
+    assert.equal(RULES.validScopes.at(-1), 'agent-task:run', '缺 agent-task:run（跑 npm run sync-rules）');
     assert.equal(new Set(RULES.validScopes).size, RULES.validScopes.length, 'validScopes 不应有重复');
 });
 

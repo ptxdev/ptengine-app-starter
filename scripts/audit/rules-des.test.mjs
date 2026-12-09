@@ -143,6 +143,23 @@ test('DES-001：不命中 —— jobs:run 由 manifest backend.jobs、ctx.pt.job
         [['manifest.json', 0, 'jobs:run']]);
 });
 
+test('DES-001：agent-task:run —— 前端 PtApp.agentTask.* 算在用；用了未声明报首次出现处，声明了没用报 manifest', async () => {
+    const noBackendUse = 'export async function h(ctx) { return ctx.json({}); }\n';
+    // 用了未声明
+    assert.deepEqual(await scoped(WITH_BACKEND([]), {
+        'web/src/a.ts': 'fetch("/api/x");\nconst t = await window.PtApp.agentTask.latest("bf-report-2026");\n',
+        'backend/src/index.ts': noBackendUse
+    }), [['web/src/a.ts', 2, 'agent-task:run']]);
+    // 声明了没用
+    assert.deepEqual(await scoped(WITH_BACKEND(['agent-task:run']), { ...WEB_CALLS_API, 'backend/src/index.ts': noBackendUse }),
+        [['manifest.json', 0, 'agent-task:run']]);
+    // 声明且在用：不报
+    assert.deepEqual(await scoped(WITH_BACKEND(['agent-task:run']), {
+        'web/src/a.ts': 'fetch("/api/x"); await PtApp.agentTask.submit("bf-report-2026", {});\n',
+        'backend/src/index.ts': noBackendUse
+    }), []);
+});
+
 // ─── DES-002 ───
 test('DES-001：page:inspect —— 后端 ctx.pt.page.* / 前端 PtApp.page.* 都算在用；用了未声明报首次出现处，声明了没用报 manifest', async () => {
     // 用了未声明：后端
