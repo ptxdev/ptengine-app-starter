@@ -188,6 +188,7 @@ window.PtApp = {
     asset: { list(input?), sharedWithMe(input?), get({ type, id }) };  // 以使用者身份读 Drive 资产；需 asset:read、app-sdk ≥ 2.8
     subscriptions?: { open({ type?, params?, title? }?) };  // 打开宿主的订阅抽屉（需 jobs:run）；旧运行时没有 —— 先能力探测，见「定时任务」
     page?: { inspect(input), getInspection(inspectionId) };  // 页面加载检测（需 page:inspect、app-sdk ≥ 2.12）；旧运行时没有 —— 先能力探测，见「页面加载检测」
+    agentTask?: { submit(type, params, opts?), get(taskId), latest(type), cancel(taskId), getArtifact(taskId), render(taskId, el, opts?) };  // 托管 Agent 任务（需 agent-task:run、app-sdk ≥ 2.13）；旧运行时没有 —— 先能力探测，见「托管 Agent 任务」
     ai:    { provideContext(fn | null) };    // 页面内容抽取的覆盖入口（多数应用不用碰）
     auth:  { getAppToken() };                // ⚠️ 调自己后端用；需 app-sdk ^2.0.0
     on(event: 'context' | 'route' | 'overlay.click', cb);
@@ -735,6 +736,35 @@ async function waitForInspection(ctx: Context, inspectionId: string,
 同一组参数 10 分钟内复用缓存，同一订阅短时间内重跑不会重复扣配额；但每个 run 最多 10 次新检测，
 一次检测多个 URL 时按顺序提交、注意 run 预算（300 s）—— 等不完的把 `inspectionId` 存下来，下一次 run 再取。
 
+### 托管 Agent 任务（agent-task:run）
+
+`manifest.json` 的 `scopes` 加 `"agent-task:run"`（**写类**，自建应用也要管理员显式同意）。前端 `PtApp.agentTask.*`（`@ptengine/app-sdk` ≥ 2.13，**可选**：
+先 `typeof PtApp.agentTask?.submit === 'function'`，宿主较旧时 reject `PT_METHOD_NOT_ALLOWED`）。平台把任务交给托管的 agent 生成，**人工审核通过后**
+产物（单文件 HTML）才回到平台；生成 + 审核可能要几天，所以页面每次打开调 `latest(type)` 展示当前状态，不要等在一个调用上。
+
+```js
+const at = window.PtApp.agentTask;
+const { task } = await at.latest('bf-report-2026');
+if (!task) showForm();
+else if (task.status === 'published') await at.render(task.taskId, el);        // sandbox iframe + 平台 CSP
+else if (['queued', 'generating', 'in_review'].includes(task.status)) showProgress(task.status, task.expectedTurnaroundHours);
+else showRetry(task.error.code, task.error.reason);                              // rejected / failed / cancelled
+
+try { await at.submit('bf-report-2026', params, { idempotencyKey: crypto.randomUUID() }); }
+catch (e) {
+    if (e.code === 'AGENT_TASK_ALREADY_ACTIVE') openTask(e.details?.taskId);
+    else if (e.code === 'AGENT_TASK_PARAMS_INVALID') showFieldErrors(e.details?.reasons || []);
+    else showError(e.code);
+}
+```
+
+- **平台只返回状态与错误码，不返回文案**：`status` / `error.code` / `error.reason`（驳回原因码）的提示文案由应用自己写；`message` 只给开发者看。
+- 同一档案、同一应用、同一类型同时只能有一个进行中的任务（`AGENT_TASK_ALREADY_ACTIVE`，`details.taskId`）；`cancel` 只在 `queued` / `generating` 可用。
+- **展示一律用 `render`**：产物带脚本，`innerHTML` 插进应用页面等于让报告拿到应用的权限。
+- 任务类型由平台登记，限定哪些应用能提交（`AGENT_TASK_TYPE_NOT_ALLOWED`）；参数形状由类型定义（`AGENT_TASK_PARAMS_INVALID` + `details.reasons`）。
+- 本地 dev 假宿主：`submit` 返回 `queued`，下一次 `get` / `latest` 变 `published` 并带示例产物。AI Builder 预览里 `submit` / `cancel` 回 `PREVIEW_READ_ONLY`。
+- 错误码全表见 `@ptengine/app-sdk` README「Hosted agent tasks」。
+
 ### 预览模式写法
 
 用户在预览面板里点「生成预览」时，平台以 `ctx.auth.preview === true` 真的跑一次任务路由。目标：**预览里看到的就是正式运行会发出的东西，但没有副作用**。
@@ -1020,7 +1050,7 @@ npm run package    # 组装 zip + 结构自检
 
 ### 权限声明（manifest.scopes）
 
-合法值以 `scripts/rules.json` 的 `validScopes` 为准（那份从平台生成，`npm run sync-rules` 同步）：`analytics:read`、`profile:read`、`user:read`、`ui:notify`、`openapi:read`、`asset:write`、`ai:invoke`、`asset:read`、`jobs:run`、`notify:send`、`page:inspect`。**这里不要再写死一个数字**——「只有四个」这句在 `openapi:read` 加进来时就已经错了，直到 `asset:write` 又加一个才被发现。
+合法值以 `scripts/rules.json` 的 `validScopes` 为准（那份从平台生成，`npm run sync-rules` 同步）：`analytics:read`、`profile:read`、`user:read`、`ui:notify`、`openapi:read`、`asset:write`、`ai:invoke`、`asset:read`、`jobs:run`、`notify:send`、`page:inspect`、`agent-task:run`。**这里不要再写死一个数字**——「只有四个」这句在 `openapi:read` 加进来时就已经错了，直到 `asset:write` 又加一个才被发现。
 写未定义或拼错的值会导致**上传校验失败**。遵循最小权限原则。
 
 | scope | 管什么 | 授权 |
@@ -1033,6 +1063,7 @@ npm run package    # 组装 zip + 结构自检
 | `ai:invoke` | `ctx.pt.ai.chat / stream` | **写类**（花钱），同上；额度用完返回 `AI_BUDGET_EXCEEDED` |
 | `notify:send` | `ctx.pt.notify.email` / `notify.send` / `ctx.pt.render.chart` | **写类**，管理员必须显式同意；以 Ptengine 的名义给工作区成员发信、向使用者配置的通知渠道发消息（同一个 scope） |
 | `page:inspect` | 前端 `PtApp.page.*` / 后端 `ctx.pt.page.*`（页面加载检测） | **写类**（花钱，且以平台身份访问客户站点），自建应用也必须管理员显式同意；只能检测当前档案配置的域名（及子域），见[页面加载检测](#页面加载检测检测--等结果--aichat-总结--notifysendpageinspect) |
+| `agent-task:run` | 前端 `PtApp.agentTask.*`（托管 Agent 任务，如黑五报告；**只有前端**，后端没有 `ctx.pt.agentTask`） | **写类**（平台托管的 agent 代客户读档案数据、占用人工审核），自建应用也必须管理员显式同意；任务类型由平台登记并限定可提交的应用，见[托管 Agent 任务](#托管-agent-任务agent-taskrun) |
 
 数据类 scope（取数 / 资产 / AI / 页面检测 / Open API）决定平台给不给后端挂数据网关或 Open API 地址：
 一条都没声明 → 没有 binding，501（`PT_GATEWAY_NOT_BOUND` / `PT_OPENAPI_NOT_DECLARED`）；

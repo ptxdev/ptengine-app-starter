@@ -19,7 +19,9 @@ const SCOPE_USES = {
     'asset:read': /ctx\.pt\.asset\.(list|sharedWithMe|get)\(/,
     'openapi:read': /ctx\.pt\.openApiUrl/,
     // 页面加载检测：后端 ctx.pt.page.*、前端 PtApp.page.* 都要它（写类，两边用了都得声明）
-    'page:inspect': /ctx\.pt\.page\.|PtApp\.page\./
+    'page:inspect': /ctx\.pt\.page\.|PtApp\.page\./,
+    // 托管 Agent 任务：v1 只开放前端 PtApp.agentTask.*（宿主桥）；以后开放 ctx.pt.agentTask 再加后端写法
+    'agent-task:run': /PtApp\.agentTask\./
 };
 /**
  * 只用于「声明了没用」方向的额外在用认定（「用了未声明」仍只认 SCOPE_USES）：

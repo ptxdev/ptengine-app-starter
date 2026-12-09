@@ -64,7 +64,8 @@
         "asset:read",
         "jobs:run",
         "notify:send",
-        "page:inspect"
+        "page:inspect",
+        "agent-task:run"
     ],
     "aiModels": [
         "claude-opus-5-5",
