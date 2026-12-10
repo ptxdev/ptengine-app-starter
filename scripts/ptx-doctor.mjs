@@ -864,6 +864,55 @@ export function checkSubscriptionItems(manifest, rules = RULES.jobs) {
 }
 
 /**
+ * manifest `backend.tasks[]`：应用自带执行方的异步任务类型（应用后端 ctx.pt.agentTask.create / complete）。
+ * 形状、scope、schemaVersion 不合规 → bad（平台上传 MANIFEST_TASKS_INVALID / MANIFEST_TASKS_SCOPE_MISSING，规则读 rules.manifestTasks）；
+ * 声明了却在 backend/src 里找不到 agentTask.create → warn（上传照样成功，只是这个类型永远建不出任务）。
+ */
+export function checkAgentTasks(root, manifest, rules = RULES.manifestTasks) {
+    const tasks = manifest?.backend?.tasks;
+    if (tasks === undefined) return [];
+    if (!rules || ['typePattern', 'max', 'titleMax', 'timeoutMinutes', 'resultKinds', 'requiresScope'].some(k => rules[k] == null)) {
+        return [{ level: 'warn', msg: 'scripts/rules.json 没有 manifestTasks 段（规则快照过旧），跳过 backend.tasks 检查', why: '升级 starter 的 scripts/（维护者跑 npm run sync-rules）。' }];
+    }
+    const out = [];
+    const bad = (msg, code = 'MANIFEST_TASKS_INVALID') => out.push({ level: 'bad', msg, why: `平台上传会以 ${code} 拒收。` });
+    if (!Array.isArray(tasks)) { bad('backend.tasks 必须是数组'); return out; }
+    if (tasks.length === 0) return [];
+    if (manifest.schemaVersion !== rules.requiresSchemaVersion) bad(`声明了 backend.tasks，schemaVersion 必须是 ${rules.requiresSchemaVersion}`);
+    if (!(manifest.scopes ?? []).includes(rules.requiresScope)) {
+        bad(`manifest 声明了 backend.tasks，但 scopes 里没有 ${rules.requiresScope}`, 'MANIFEST_TASKS_SCOPE_MISSING');
+    }
+    if (tasks.length > rules.max) bad(`backend.tasks 最多 ${rules.max} 个（现在 ${tasks.length} 个）`);
+    const typeRe = new RegExp(rules.typePattern);
+    const seen = new Set();
+    const { min, max } = rules.timeoutMinutes;
+    for (const [i, t] of tasks.entries()) {
+        const at = `backend.tasks[${i}]`;
+        if (!isPlainObj(t)) { bad(`${at} 必须是对象`); continue; }
+        if (typeof t.type !== 'string' || !typeRe.test(t.type)) bad(`${at}.type 必须匹配 ${rules.typePattern}（小写字母开头，最长 32）`);
+        else if (seen.has(t.type)) bad(`${at}.type "${t.type}" 重复`);
+        else seen.add(t.type);
+        if (typeof t.title !== 'string' || !t.title.trim() || t.title.length > rules.titleMax) bad(`${at}.title 必须是 1–${rules.titleMax} 个字符的字符串`);
+        if (t.timeoutMinutes !== undefined && !(Number.isInteger(t.timeoutMinutes) && t.timeoutMinutes >= min && t.timeoutMinutes <= max)) {
+            bad(`${at}.timeoutMinutes 必须是 ${min}–${max} 的整数（不写默认 ${rules.timeoutMinutes.default}）`);
+        }
+        if (t.result !== undefined && !rules.resultKinds.includes(t.result)) bad(`${at}.result 只能是 ${rules.resultKinds.map(k => `"${k}"`).join(' / ')}`);
+    }
+    if (out.length === 0) {
+        const code = listSourceFiles(join(root, 'backend', 'src')).map(p => stripJsComments(readFileSync(p, 'utf8'))).join('\n');
+        if (!/agentTask\s*\.\s*create\s*\(/.test(code)) {
+            out.push({
+                level: 'warn', msg: '声明了 backend.tasks，但 backend/src 里没有调用 ctx.pt.agentTask.create(',
+                why: '上传不会报错，但这些任务类型永远建不出任务。在后端路由里用 ctx.pt.agentTask.create 建任务、再调你自己的服务。'
+            });
+        } else {
+            out.push({ level: 'ok', msg: `异步任务类型声明合规（${tasks.length} 个）` });
+        }
+    }
+    return out;
+}
+
+/**
  * 迁移必须**可加**（只增不减）。
  *
  * 平台的迁移只进不退：回滚会把前端与后端一起切回旧版本，但**数据库结构留在新的位置**。
@@ -1170,6 +1219,7 @@ export async function run(args, root) {
     results.push(...checkNotifyEmailUnavailable(root));
     results.push(...checkInstantNotify(root, manifest));
     results.push(...checkSubscriptionItems(manifest));
+    results.push(...checkAgentTasks(root, manifest));
     checkMigrationsAdditive(root, manifest, results);
     checkGitignore(root);
     checkTokenLeak(root);
