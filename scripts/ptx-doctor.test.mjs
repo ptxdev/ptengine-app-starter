@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkMigrationsAdditive, checkTailwindContent, checkPackageFloors, PACKAGE_FLOORS, checkJobs, findRouteHandler, checkNotifyScope, checkRemovedNotifyApis, checkSubscriptionItems, checkInstantNotify, checkNotifyEmailUnavailable } from './ptx-doctor.mjs';
+import { checkMigrationsAdditive, checkTailwindContent, checkPackageFloors, PACKAGE_FLOORS, checkJobs, findRouteHandler, checkNotifyScope, checkRemovedNotifyApis, checkSubscriptionItems, checkInstantNotify, checkNotifyEmailUnavailable, checkAgentTasks } from './ptx-doctor.mjs';
 import { RULES } from './manifest.mjs';
 
 function fixture(files) {
@@ -549,3 +549,43 @@ test('checkInstantNotify：读注入的 manifestNotify；缺段 → warn（提�
     assert.deepEqual(checkInstantNotify(root, withInstant(undefined, ['notify:send']), injected), []);
     assert.equal(checkInstantNotify(root, withInstant(undefined, ['jobs:run']), injected)[0]?.level, 'info');
 });
+
+// ─── backend.tasks ───────────────────────────────────────────────────────
+function tasksProject(code) {
+    const root = mkdtempSync(join(tmpdir(), 'ptx-doctor-tasks-'));
+    mkdirSync(join(root, 'backend', 'src'), { recursive: true });
+    writeFileSync(join(root, 'backend', 'src', 'index.ts'), code);
+    return root;
+}
+const TASK_MF = (tasks, extra = {}) => ({ schemaVersion: 2, scopes: ['agent-task:run'], backend: { tasks }, ...extra });
+const CREATE_CODE = "export default { 'POST /audit': async ctx => { await ctx.pt.agentTask.create({ type: 'seo-audit', params: {} }); } };";
+
+test('checkAgentTasks：没有 backend.tasks → 不产出；合规且后端有 create → ok', () => {
+    assert.deepEqual(checkAgentTasks(tasksProject(''), { backend: {} }), []);
+    const out = checkAgentTasks(tasksProject(CREATE_CODE), TASK_MF([{ type: 'seo-audit', title: 'SEO', timeoutMinutes: 120, result: 'json' }]));
+    assert.deepEqual(out.map(r => r.level), ['ok']);
+});
+
+test('checkAgentTasks：缺 scope → MANIFEST_TASKS_SCOPE_MISSING；schemaVersion 1 / 形状错 → MANIFEST_TASKS_INVALID', () => {
+    const root = tasksProject(CREATE_CODE);
+    const noScope = checkAgentTasks(root, TASK_MF([{ type: 'a', title: 't' }], { scopes: [] }));
+    assert.ok(noScope.some(r => r.level === 'bad' && /MANIFEST_TASKS_SCOPE_MISSING/.test(r.why)));
+    const v1 = checkAgentTasks(root, TASK_MF([{ type: 'a', title: 't' }], { schemaVersion: 1 }));
+    assert.ok(v1.some(r => r.level === 'bad' && /schemaVersion/.test(r.msg)));
+    const shapes = checkAgentTasks(root, TASK_MF([
+        { type: 'Bad', title: 't' }, { type: 'a', title: '' }, { type: 'b', title: 't', timeoutMinutes: 1 },
+        { type: 'c', title: 't', result: 'pdf' }, { type: 'c', title: 't' }
+    ]));
+    assert.equal(shapes.filter(r => r.level === 'bad').length, 5);
+    assert.ok(shapes.every(r => /MANIFEST_TASKS_INVALID/.test(r.why)));
+});
+
+test('checkAgentTasks：后端没调用 agentTask.create（注释里的不算）→ warn；上限读 rules.manifestTasks', () => {
+    const out = checkAgentTasks(tasksProject('// ctx.pt.agentTask.create(\nexport default {};'), TASK_MF([{ type: 'a', title: 't' }]));
+    assert.deepEqual(out.map(r => r.level), ['warn']);
+    assert.equal(RULES.manifestTasks.max, 10);
+    const tight = { ...RULES.manifestTasks, max: 1 };
+    const two = checkAgentTasks(tasksProject(CREATE_CODE), TASK_MF([{ type: 'a', title: 't' }, { type: 'b', title: 't' }]), tight);
+    assert.ok(two.some(r => r.level === 'bad' && /最多 1/.test(r.msg)));
+});
+

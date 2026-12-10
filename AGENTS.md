@@ -279,6 +279,9 @@ ctx.pt.notify.send({ title, text?, imageUrl?, link? })   // 发一条通知到�
 ctx.pt.page.inspect({ url, device?, settleMs?, filter? }) / .getInspection(inspectionId)
                                      // 页面加载检测：用 Ptengine 的浏览器打开本档案网站的页面，读 console / 异常 / 失败请求 / 性能（需 page:inspect、app-backend ≥ 0.11）。见「页面加载检测」
 
+ctx.pt.agentTask.create({ type, params?, idempotencyKey? }) / .complete({ taskId, result | html | outcome… })
+                                     // 自建异步任务：建任务拿回传地址 + 密钥，调自己的服务；结果由平台保存（需 agent-task:run + manifest backend.tasks）。见「自建异步任务」
+
 ctx.requireScope('analytics:read')   // 缺则抛 403 SCOPE_REQUIRED
 ctx.requireTrigger('job') // 任务路由第一行；用户请求打进来 403 JOB_ONLY
 ctx.auth.trigger / runId / preview   // 'job' | 'user'；runId 做幂等键；preview 时不要写会影响正式运行的状态、不碰外部系统
@@ -739,8 +742,8 @@ async function waitForInspection(ctx: Context, inspectionId: string,
 ### 托管 Agent 任务（agent-task:run）
 
 `manifest.json` 的 `scopes` 加 `"agent-task:run"`（**写类**，自建应用也要管理员显式同意）。前端 `PtApp.agentTask.*`（`@ptengine/app-sdk` ≥ 2.13，**可选**：
-先 `typeof PtApp.agentTask?.submit === 'function'`，宿主较旧时 reject `PT_METHOD_NOT_ALLOWED`）。平台把任务交给托管的 agent 生成，**人工审核通过后**
-产物（单文件 HTML）才回到平台；生成 + 审核可能要几天，所以页面每次打开调 `latest(type)` 展示当前状态，不要等在一个调用上。
+先 `typeof PtApp.agentTask?.submit === 'function'`，宿主较旧时 reject `PT_METHOD_NOT_ALLOWED`）。平台把任务交给平台登记的执行方（执行方自己可能有审核环节），
+交付的产物才回到平台；可能要几天，所以页面每次打开调 `latest(type)` 展示当前状态，不要等在一个调用上。
 
 ```js
 const at = window.PtApp.agentTask;
@@ -758,12 +761,51 @@ catch (e) {
 }
 ```
 
-- **平台只返回状态与错误码，不返回文案**：`status` / `error.code` / `error.reason`（驳回原因码）的提示文案由应用自己写；`message` 只给开发者看。
+- **平台只返回状态与错误码，不返回文案**：`status` / `error.code` / `error.reason`（执行方给的原因码）的提示文案由应用自己写；`message` 只给开发者看。
 - 同一档案、同一应用、同一类型同时只能有一个进行中的任务（`AGENT_TASK_ALREADY_ACTIVE`，`details.taskId`）；`cancel` 只在 `queued` / `generating` 可用。
 - **展示一律用 `render`**：产物带脚本，`innerHTML` 插进应用页面等于让报告拿到应用的权限。
-- 任务类型由平台登记，限定哪些应用能提交（`AGENT_TASK_TYPE_NOT_ALLOWED`）；参数形状由类型定义（`AGENT_TASK_PARAMS_INVALID` + `details.reasons`）。
+- 这类任务类型由平台登记，限定哪些应用能提交（`AGENT_TASK_TYPE_NOT_ALLOWED`）；参数形状由类型定义（`AGENT_TASK_PARAMS_INVALID` + `details.reasons`）。
 - 本地 dev 假宿主：`submit` 返回 `queued`，下一次 `get` / `latest` 变 `published` 并带示例产物。AI Builder 预览里 `submit` / `cancel` 回 `PREVIEW_READ_ONLY`。
 - 错误码全表见 `@ptengine/app-sdk` README「Hosted agent tasks」。
+
+#### 自建异步任务（manifest `backend.tasks`）
+
+要让应用调**自己的**外部服务（生成报告、跑审计、调第三方 AI…）并异步拿结果：任务类型写在 manifest 里，
+**后端**建任务、用自己的 `backend.secrets` 调服务，服务做完把结果回传给平台；前端照样 `latest` / `get` / `render` 读。
+平台**不做审核**、不调你的服务，只管状态、超时与保存结果。需 `@ptengine/app-backend` 带 `ctx.pt.agentTask` 的版本（见其 CHANGELOG）。
+
+```json
+"schemaVersion": 2,
+"scopes": ["agent-task:run"],
+"backend": {
+    "secrets": ["MY_SERVICE_TOKEN"],
+    "egress": ["api.my-service.com"],
+    "tasks": [{ "type": "seo-audit", "title": "SEO 审计", "timeoutMinutes": 120, "result": "json" }]
+}
+```
+
+```ts
+'POST /audit': async ctx => {
+    const { task, callback } = await ctx.pt.agentTask.create({ type: 'seo-audit', params: { url: ctx.body.url }, idempotencyKey: ctx.body.requestId });
+    await ctx.fetch('https://api.my-service.com/jobs', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ctx.secrets.MY_SERVICE_TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ input: { url: ctx.body.url }, callbackUrl: callback.url, callbackSecret: callback.secret })
+    });
+    return { taskId: task.taskId };   // callback.secret 绝不回给浏览器
+}
+```
+
+- 服务做完 POST `callback.url`（`X-PT-Timestamp` + `X-PT-Signature: v1=<hex(HMAC-SHA256(secret, ts + "." + rawBody))>`），
+  body `{ requestId: taskId, executorRef, revision: 1, result: {…} }`；`result: "html"` 的类型改传 `html` + `sha256`；失败传
+  `{ outcome: "failed", reasonCode }`。也可以由后端自己拿到结果后调 `ctx.pt.agentTask.complete({ taskId, result })`。
+  服务反过来回调**你的后端**时，用 `verifyAgentTaskCallback` 验签。签名格式与字段以 `@ptengine/app-backend` README 为准。
+- `type` 匹配 `^[a-z][a-z0-9-]{0,31}$`，最多 10 个；`timeoutMinutes` 5–10080（默认 1440），超时 `failed` / `AGENT_TASK_GENERATION_TIMEOUT`；
+  `result` 为 `json`（默认，≤ 1 MiB，前端在 `task.result` 里拿）或 `html`（≤ 5 MiB，用 `render` 展示）。
+- 同一工作区同一类型最多 3 个进行中（`AGENT_TASK_ALREADY_ACTIVE`）。这些类型**前端不能 `submit`**（`AGENT_TASK_TYPE_NOT_ALLOWED`）。
+- `npm run doctor`：形状 / `schemaVersion` / 缺 `agent-task:run` 报 bad（上传会以 `MANIFEST_TASKS_INVALID` / `MANIFEST_TASKS_SCOPE_MISSING` 拒收）；
+  声明了却没调用 `ctx.pt.agentTask.create` 报 warn。
+- 本地 `ptx dev` 没有这条的桩：`ctx.pt.agentTask.*` 回 501 `PT_GATEWAY_NOT_BOUND`，部署到平台后联调。
 
 ### 预览模式写法
 
@@ -1063,7 +1105,7 @@ npm run package    # 组装 zip + 结构自检
 | `ai:invoke` | `ctx.pt.ai.chat / stream` | **写类**（花钱），同上；额度用完返回 `AI_BUDGET_EXCEEDED` |
 | `notify:send` | `ctx.pt.notify.email` / `notify.send` / `ctx.pt.render.chart` | **写类**，管理员必须显式同意；以 Ptengine 的名义给工作区成员发信、向使用者配置的通知渠道发消息（同一个 scope） |
 | `page:inspect` | 前端 `PtApp.page.*` / 后端 `ctx.pt.page.*`（页面加载检测） | **写类**（花钱，且以平台身份访问客户站点），自建应用也必须管理员显式同意；只能检测当前档案配置的域名（及子域），见[页面加载检测](#页面加载检测检测--等结果--aichat-总结--notifysendpageinspect) |
-| `agent-task:run` | 前端 `PtApp.agentTask.*`（托管 Agent 任务，如黑五报告；**只有前端**，后端没有 `ctx.pt.agentTask`） | **写类**（平台托管的 agent 代客户读档案数据、占用人工审核），自建应用也必须管理员显式同意；任务类型由平台登记并限定可提交的应用，见[托管 Agent 任务](#托管-agent-任务agent-taskrun) |
+| `agent-task:run` | Agent 任务：前端 `PtApp.agentTask.*`（平台登记的类型如黑五报告，前端 `submit`）；后端 `ctx.pt.agentTask.create / complete`（manifest `backend.tasks` 声明的自建类型，调自己的服务） | **写类**（可能代客户读档案数据、调外部服务），自建应用也必须管理员显式同意；见[托管 Agent 任务](#托管-agent-任务agent-taskrun) |
 
 数据类 scope（取数 / 资产 / AI / 页面检测 / Open API）决定平台给不给后端挂数据网关或 Open API 地址：
 一条都没声明 → 没有 binding，501（`PT_GATEWAY_NOT_BOUND` / `PT_OPENAPI_NOT_DECLARED`）；
