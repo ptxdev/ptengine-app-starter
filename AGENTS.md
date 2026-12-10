@@ -772,7 +772,7 @@ catch (e) {
 
 要让应用调**自己的**外部服务（生成报告、跑审计、调第三方 AI…）并异步拿结果：任务类型写在 manifest 里，
 **后端**建任务、用自己的 `backend.secrets` 调服务，服务做完把结果回传给平台；前端照样 `latest` / `get` / `render` 读。
-平台**不做审核**、不调你的服务，只管状态、超时与保存结果。需 `@ptengine/app-backend` 带 `ctx.pt.agentTask` 的版本（见其 CHANGELOG）。
+平台**不做审核**、不调你的服务，只管状态、超时与保存结果。需 `@ptengine/app-backend` ≥ 0.12、`@ptengine/app-sdk` ≥ 2.14（本脚手架 v3.12.0 起已带）。
 
 ```json
 "schemaVersion": 2,
